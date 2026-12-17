@@ -2,9 +2,11 @@
 
 A native SwiftUI client for Autolith on your computer, with iPad sidebar navigation, live session status, search, durable conversation history, tool details, message drafts, and create/pause/stop controls. It also supports iPhone. Requires iOS 18 or later.
 
+This fork ports the companion bridge to Autolith 0.77's world server until that work lands upstream.
+
 ## Quick start
 
-On the backend host, install Autolith 0.72 and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
+On the backend host, install Autolith 0.77 and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
 
 ### 1. Build the bridge
 
@@ -14,7 +16,7 @@ With a Swift toolchain (Xcode or the Command Line Tools on macOS):
 swift build -c release
 ```
 
-With Nix, `nix profile add github:chakanysystems/autolith-remote#autolith-bridge` installs the same bridge.
+With Nix, `nix profile add github:nrdxp/autolith-remote#autolith-bridge` installs the same bridge.
 
 ### 2. Start it
 
@@ -60,7 +62,7 @@ Connect Tailscale on the computer and iPad. In the app, enter your computer's Ta
 
 Run the bridge on macOS 14+ or Linux with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run Autolith on the same host. Building needs a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries; Nix is optional.
 
-Autolith 0.72 runs every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600. A missing config directory is created with mode 0700; an existing one keeps its mode. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
+Autolith 0.77 runs every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600. A missing config directory is created with mode 0700; an existing one keeps its mode. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
 
 Follow the [quick start](#quick-start) for pairing. When copying a SwiftPM build, include `AutolithCompanion_AutolithBridge.bundle` on macOS or `AutolithCompanion_AutolithBridge.resources` on Linux beside the executable.
 
@@ -89,7 +91,7 @@ The flake exports `autolith-bridge` as both a package and a command-line app, wi
 To run without installing into your profile:
 
 ```sh
-nix run github:chakanysystems/autolith-remote#autolith-bridge
+nix run github:nrdxp/autolith-remote#autolith-bridge
 ```
 
 From a local checkout, use `nix run .`, `nix build .`, or `nix flake check`. Linux builds run the full Swift test suite. Every build checks startup of the installed executable without injected library paths. Run the macOS suite with Xcode's `swift test`; Nix's Darwin SwiftPM lacks Apple's XCTest runner. `nix build` puts the executable at `result/bin/autolith-bridge`.

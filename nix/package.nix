@@ -114,7 +114,7 @@ stdenv.mkDerivation {
 
   meta = {
     description = "Local bridge between the Autolith mobile client and backend";
-    homepage = "https://github.com/chakanysystems/autolith-remote";
+    homepage = "https://github.com/nrdxp/autolith-remote";
     license = lib.licenses.asl20;
     platforms = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
     mainProgram = "autolith-bridge";

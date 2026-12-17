@@ -1,5 +1,5 @@
 ;; Evaluated as one lexical form through the world server's authenticated
-;; management REPL (verified against Autolith 0.72). Sessions are the person's
+;; management REPL (verified against Autolith 0.77). Sessions are the person's
 ;; channels in that world. No definitions or observer hooks are installed.
 (let* ((request (json-decode __REQUEST_JSON__))
        (configuration (configuration-create :defer-provider-validation-p t))
@@ -23,19 +23,44 @@
                (t "")))
        (unix-time (time)
          (when (typep time '(integer 2208988800)) (- time 2208988800)))
-       (world-entry ()
-         (or (world-client-entry configuration)
-             (fail "The Autolith world server is not running.")))
-       (world-call (operation &optional arguments)
-         (rest (world-terminal-query-record (world-entry) operation arguments)))
-       (channel-call (identifier operation)
-         (rest (world-terminal-query-record
-                (world-terminal--find-record configuration identifier) operation)))
-       (live-statuses ()
-         (world-channel-statuses configuration))
-       (live-status (identifier)
-         (find identifier (live-statuses)
-               :key (lambda (status) (getf status :session-id)) :test #'equal))
+        (world-call (operation &optional arguments)
+          (let ((connection (world-startup-connect configuration)))
+            (unless connection
+              (fail "The Autolith world server is not running."))
+            (unwind-protect
+                (if arguments
+                    (world-mux-call connection operation :fields arguments)
+                    (world-mux-call connection operation))
+              (world-mux-close connection))))
+        (channel-call (identifier operation)
+          (let ((connection (world-startup-connect configuration)))
+            (unless connection
+              (fail "The Autolith world server is not running."))
+            (unwind-protect
+                (world-mux-call connection operation :channel-id identifier)
+              (world-mux-close connection))))
+        (live-statuses ()
+          (let ((offset 0)
+                (statuses nil))
+            (loop
+              (let ((page (world-call :catalogue
+                                      (list :offset offset :limit 64 :runtime-p t))))
+                (dolist (record (getf page :records))
+                  (when (eq (getf record :kind) :status)
+                    (push (list :session-id (getf record :channel-id)
+                                :state (getf record :state)
+                                :cwd (getf record :cwd)
+                                :conversation-title (getf record :conversation-title)
+                                :queued-input-count (getf record :queued-input-count)
+                                :job-live-count (getf record :job-live-count))
+                          statuses)))
+                (let ((next (getf page :next-offset)))
+                  (unless next
+                    (return (nreverse statuses)))
+                  (setf offset next))))))
+        (live-status (identifier)
+          (find identifier (live-statuses)
+                :key (lambda (status) (getf status :session-id)) :test #'equal))
        (active-pathname (identifier)
          (conversation-storage-active-pathname
           (conversation-pathname-for-id configuration identifier)))
@@ -47,19 +72,19 @@
            (or (and active (unix-time (file-write-date active))) 0)))
        (efforts (model)
          (coerce (configuration--reasoning-efforts-for (or model "")) 'vector))
-       (live-json (fields)
-         (let ((model (or (getf fields :model) "")))
-           (json-object "id" (getf fields :session-id)
-                        "pid" (getf fields :pid)
-                        "title" (or (getf fields :conversation-title) "New session")
-                        "state" (keyword-text (getf fields :state))
-                        "workspace" (or (getf fields :cwd) "")
-                        "model" model
-                        "effort" (getf fields :reasoning-effort)
-                        "supportedEfforts" (efforts model)
-                        "permissions" (keyword-text (getf fields :permission-mode))
-                        "queued" (or (getf fields :queued-input-count) 0)
-                        "jobs" (or (getf fields :job-live-count) 0))))
+        (live-json (fields)
+          (let ((model (or (getf fields :model) "")))
+            (json-object "id" (getf fields :session-id)
+                         "pid" (getf fields :pid)
+                         "title" (or (getf fields :conversation-title) "New session")
+                         "state" (or (keyword-text (getf fields :state)) "active")
+                         "workspace" (or (getf fields :cwd) "")
+                         "model" model
+                         "effort" (getf fields :reasoning-effort)
+                         "supportedEfforts" (efforts model)
+                         "permissions" (or (keyword-text (getf fields :permission-mode)) "ask")
+                         "queued" (or (getf fields :queued-input-count) 0)
+                         "jobs" (or (getf fields :job-live-count) 0))))
        (stopped-json (identifier &optional channel)
          (let ((fields (header identifier)))
            (when (or fields channel)
@@ -141,7 +166,7 @@ per quote or backslash when printed as a Lisp string, and a separator."
        (conversation (identifier)
          (unless (active-pathname identifier)
            (fail "Conversation no longer exists."))
-         (conversation-replay-load configuration identifier))
+          (conversation-replay-load-identity (conversation-pathname-for-id configuration identifier)))
        (transcript-source ()
          (let* ((identifier (required "id"))
                 (active (active-pathname identifier))
@@ -179,21 +204,22 @@ per quote or backslash when printed as a Lisp string, and a separator."
              (fail "after must be a nonnegative integer."))
            ;; A channel that has not persisted its first message has no history yet.
            (when (or (active-pathname identifier) (not (live-status identifier)))
-             (block collect
-               (conversation-replay--map-records
-                (conversation identifier)
-                (lambda (record)
-                  (when (> (or (getf (rest record) :seq) 0) after)
-                    (let ((projected (conversation-replay-project-record record)))
-                      (when (and projected (shown-record-p projected))
-                        (let* ((event (event-json projected))
-                               (cost (printed-size event)))
-                          ;; A page always holds at least one event.
-                          (when (and kept (> (+ size cost) transcript-budget))
-                            (setf more t)
-                            (return-from collect))
-                          (incf size cost)
-                          (push event kept)))))))))
+              (block collect
+                (conversation--map-record-window
+                 (conversation identifier)
+                 (lambda (record)
+                   (when (> (or (getf (rest record) :seq) 0) after)
+                     (let ((projected (conversation-replay-project-record record)))
+                       (when (and projected (shown-record-p projected))
+                         (let* ((event (event-json projected))
+                                (cost (printed-size event)))
+                           ;; A page always holds at least one event.
+                           (when (and kept (> (+ size cost) transcript-budget))
+                             (setf more t)
+                             (return-from collect))
+                           (incf size cost)
+                           (push event kept))))))
+                 :forward-p t :low 1))
            ;; Unpersisted Lisp results: the newest that fit, after any history.
            (when (zerop after)
              (let ((pending nil))
@@ -207,7 +233,7 @@ per quote or backslash when printed as a Lisp string, and a separator."
                (setf kept (revappend pending kept))))
            (json-object "events" (coerce (nreverse kept) 'vector)
                         "more" (if more t :json-false)
-                        "replaceEvents" (if (zerop after) t :json-false))))
+                        "replaceEvents" (if (zerop after) t :json-false)))))
        (some-application ()
          ;; The evaluator thread has no application; borrow a channel's.
          (dolist (thread (sb-thread:list-all-threads))
@@ -221,11 +247,11 @@ per quote or backslash when printed as a Lisp string, and a separator."
                            (find identifier (world-server--hosts server)
                                  :key #'world-host-channel :test #'equal))))
            (and host (eq (world-host-health host) ':ready) (world-host-application host))))
-       (world-channel-p (identifier)
-         (let ((channel (ignore-errors
-                         (world-channel-designated (world-load configuration) configuration
-                                                   identifier :error-p nil))))
-           (and channel (equal (channel-identifier channel) identifier))))
+        (world-channel-p (identifier)
+          (let ((channel (ignore-errors
+                          (world-channel-designated (world-load configuration)
+                                                    identifier :error-p nil))))
+            (and channel (equal (channel-identifier channel) identifier))))
        (tell (identifier text images)
          ;; IMAGES are local photo files the bridge wrote; Autolith copies them
          ;; into its own store before this returns.
@@ -243,10 +269,14 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                       :channel identifier
                                       :text    text
                                       :images  images)))
-               ((world-channel-p identifier)
-                ;; WORLD-SERVER-TELL evaluates Lisp in the channel's host and
-                ;; delivers prose as the person's durable message.
-                (world-call ':tell (list :channel identifier :text text)))
+                ((world-channel-p identifier)
+                 (let ((connection (world-startup-connect configuration
+                                                       :capabilities '(:approvals))))
+                   (unless connection
+                     (fail "The Autolith world server is not running."))
+                   (unwind-protect
+                       (world-client-tell connection identifier text)
+                     (world-mux-close connection))))
                (t
                 ;; A fresh channel enters the world store with its first message,
                 ;; so submit to its host as WORLD-SERVER-TELL does for Lisp. That
@@ -264,12 +294,11 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                                            (config :data-root configuration)))))
                                       images)))
                   (application-world-terminal-resume application)
-                  (application-input-controller--handle-submission
-                   (application-input-controller application)
-                   (if (input-lisp-p text)
-                       text
-                       (user-message-input-create :text text :image-pathnames stored))
-                   :interactive-p nil)))))
+                    (application-input-controller--route-submission
+                     (application-input-controller application)
+                     (if (input-lisp-p text)
+                         text
+                         (user-message-input-create :text text :image-pathnames stored)))))))
        (configured-model-items ()
          ;; The model picker's offer: credentialed providers and the configured one.
          (let ((current (ignore-errors (configuration-model-registration configuration))))
@@ -317,28 +346,28 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                   ("full" . :full-access) ("full-access" . :full-access))
                            :test #'equal))
                (fail "Invalid permission mode."))))
-       (open-channel (resume-p)
-         (let ((mode (permission-mode)))
-           (if resume-p
-               (let ((identifier (required "id")))
-                 (unless (active-pathname identifier) (fail "Conversation no longer exists."))
-                 (getf (world-call ':open (list :channel identifier :permission-mode mode))
-                       :session-id))
-               (let ((directory (uiop:ensure-directory-pathname (required "workspace"))))
-                 (unless (uiop:directory-exists-p directory)
-                   (fail "Workspace directory does not exist."))
-                 (getf (world-call ':open (list :directory (namestring (truename directory))
-                                                :new-p t :permission-mode mode))
-                       :session-id))))))
+        (open-channel (resume-p)
+          (let ((mode (permission-mode)))
+            (if resume-p
+                (let ((identifier (required "id")))
+                  (unless (active-pathname identifier) (fail "Conversation no longer exists."))
+                  (getf (world-call ':open (list :channel identifier :permission-mode mode))
+                        :channel-id))
+                (let ((directory (uiop:ensure-directory-pathname (required "workspace"))))
+                  (unless (uiop:directory-exists-p directory)
+                    (fail "Workspace directory does not exist."))
+                  (getf (world-call ':open (list :directory (namestring (truename directory))
+                                                 :new-p t :permission-mode mode))
+                        :channel-id))))))
     (json-encode
      (handler-case
        (let ((operation (required "operation")))
          (cond
-           ((string= operation "identity")
-            (let ((pid (getf (rest (rest (world-entry))) :pid)))
-              (unless (integerp pid)
-                (fail "The world endpoint record names no process."))
-              (json-object "id" (format nil "world-~D" pid))))
+             ((string= operation "identity")
+              (let ((pid (getf (world-call :status) :pid)))
+                (unless (integerp pid)
+                  (fail "The world endpoint record names no process."))
+                (json-object "id" (format nil "world-~D" pid))))
            ((string= operation "list") (json-object "sessions" (sessions)))
            ((string= operation "transcript") (transcript))
            ((string= operation "transcript-source") (transcript-source))
@@ -361,13 +390,13 @@ per quote or backslash when printed as a Lisp string, and a separator."
                 (fail "Missing string message."))
               (tell (required "id") message images))
             (json-object "ok" t))
-           ((string= operation "pause")
-            (channel-call (required "id") ':pause)
-            (json-object "ok" t))
-           ((member operation '("kill" "stop-idle") :test #'string=)
-            (world-call ':close (list :channel (required "id")
-                                      :unattached-only-p (string= operation "stop-idle")))
-            (json-object "ok" t))
+             ((string= operation "pause")
+              (channel-call (required "id") ':pause)
+              (json-object "ok" t))
+             ((member operation '("kill" "stop-idle") :test #'string=)
+              (channel-call (required "id")
+                            (if (string= operation "stop-idle") ':park ':close))
+              (json-object "ok" t))
            (t (fail "Unsupported companion operation."))))
        ;; Report failures as data; the endpoint would print the condition unreadably.
        (error (condition) (json-object "error" (princ-to-string condition)))))))
