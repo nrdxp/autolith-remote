@@ -47,6 +47,10 @@ final class BackendPool: @unchecked Sendable {
     func call(_ request: Data, context: BackendRequestContext = BackendRequestContext()) throws -> Data {
         if let object = try JSONSerialization.jsonObject(with: request) as? [String: Any],
            object["operation"] as? String == "transcript", let id = object["id"] as? String {
+            if object["tail"] != nil || object["before"] != nil {
+                let reply = try transcriptWindow(id: id, object: object, context: context)
+                return try JSONSerialization.data(withJSONObject: reply)
+            }
             guard (object["after"] as? Int ?? 0) == 0 else { return try transcript(object, context: context) }
             return try projections.load(sessionID: id, context: context,
                 source: { try self.transcriptRevision(id, context: context) },
@@ -86,6 +90,33 @@ final class BackendPool: @unchecked Sendable {
         if more { reply["more"] = true }
         if truncated { reply["truncated"] = true }
         return try JSONSerialization.data(withJSONObject: reply)
+    }
+
+    private func transcriptWindow(id: String, object: [String: Any], context: BackendRequestContext) throws -> [String: Any] {
+        let rawTail = object["tail"]
+        let rawBefore = object["before"]
+        if rawTail != nil && rawTail as? Bool == nil {
+            throw BridgeError.invalid("tail must be a boolean.")
+        }
+        let tail = rawTail as? Bool ?? false
+        if rawBefore != nil && rawBefore as? Int == nil {
+            throw BridgeError.invalid("before must be a positive integer.")
+        }
+        let before = rawBefore as? Int
+        if tail && before != nil { throw BridgeError.invalid("tail and before cannot be combined.") }
+        if !tail && before == nil { throw BridgeError.invalid("A transcript window requires tail or before.") }
+        if let before, before < 1 { throw BridgeError.invalid("Invalid transcript cursor.") }
+        var request: [String: Any] = ["operation": "transcript", "id": id]
+        if let before { request["before"] = before } else { request["tail"] = true }
+        let data = try perform(JSONSerialization.data(withJSONObject: request), context: context)
+        guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw BridgeError.invalid("Invalid transcript window response.")
+        }
+        if let error = reply["error"] as? String { throw BridgeError.invalid(error) }
+        guard (reply["events"] as? [[String: Any]]) != nil, reply["hasOlder"] is Bool else {
+            throw BridgeError.invalid("Invalid transcript window response.")
+        }
+        return reply
     }
 
     func transcriptRevision(_ id: String, context: BackendRequestContext) throws -> String {

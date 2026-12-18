@@ -189,4 +189,21 @@ final class MessageServiceTests: XCTestCase {
         XCTAssertEqual(tells, 1)
         XCTAssertThrowsError(try service.outbox.retry(id))
     }
+    func testOlderWindowDecorationKeepsReadStateWithoutPendingOutbox() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = try MessageService(file: directory.appendingPathComponent("outbox.json"), startTimer: false) { _ in [:] }
+        let id = UUID().uuidString
+        _ = try service.outbox.enqueue(id: id, sessionID: "s", workspace: "/w", text: "pending", now: 100)
+        try service.outbox.setRead(["s#1"], value: true)
+        let page = service.decorateTranscript(["events": [["id": "1", "role": "user", "tool": "", "text": "old"]],
+                                                "hasOlder": true], sessionID: "s", includePendingOutbox: false)
+        let events = page["events"] as? [[String: Any]] ?? []
+        XCTAssertEqual(events.compactMap { $0["id"] as? String }, ["1"])
+        XCTAssertEqual(events.first?["isRead"] as? Bool, true)
+        XCTAssertEqual(page["hasOlder"] as? Bool, true)
+        let tail = service.decorateTranscript(["events": []], sessionID: "s")
+        let pending = tail["events"] as? [[String: Any]] ?? []
+        XCTAssertTrue(pending.contains { ($0["id"] as? String)?.hasPrefix("outbox-") == true })
+    }
 }

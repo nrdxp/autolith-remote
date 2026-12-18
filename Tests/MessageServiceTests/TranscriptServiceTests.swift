@@ -43,4 +43,44 @@ final class TranscriptServiceTests: XCTestCase {
         XCTAssertThrowsError(try service.handle(["operation": "messages-read", "id": "s", "eventIDs": Array(repeating: "1", count: 101)]))
         XCTAssertEqual(calls, 1)
     }
+    func testWindowRequestValidationAndResponseShape() throws {
+        XCTAssertNil(try TranscriptService.parseWindowRequest(["id": "s"]))
+        XCTAssertNil(try TranscriptService.parseWindowRequest(["id": "s", "tail": false]))
+        XCTAssertEqual(try XCTUnwrap(TranscriptService.parseWindowRequest(["id": "s", "tail": true])), .newest)
+        XCTAssertEqual(try XCTUnwrap(TranscriptService.parseWindowRequest(["id": "s", "before": "seq:9"])), .older(beforeSequence: 9))
+        XCTAssertEqual(try TranscriptService.windowCursor(sequence: 9), "seq:9")
+        XCTAssertEqual(try TranscriptService.beforeSequence(cursor: "seq:9"), 9)
+        for invalid in ["", "seq:", "seq:0", "seq:-1", "seq:+2", "seq:09", "seq:1x"] {
+            XCTAssertThrowsError(try TranscriptService.beforeSequence(cursor: invalid))
+        }
+        XCTAssertThrowsError(try TranscriptService.parseWindowRequest(["id": "s", "tail": true, "before": "seq:9"])) {
+            XCTAssertEqual($0.localizedDescription, "tail and before cannot be combined.")
+        }
+        XCTAssertThrowsError(try TranscriptService.parseWindowRequest(["id": "s", "tail": "yes"]))
+        XCTAssertThrowsError(try TranscriptService.parseWindowRequest(["id": "s", "before": "bad"]))
+        XCTAssertThrowsError(try TranscriptService.parseWindowRequest(["id": "s", "tail": true, "revision": "old"])) {
+            XCTAssertEqual($0.localizedDescription, "revision cannot be combined with tail or before.")
+        }
+
+        let service = TranscriptService()
+        let revision = TranscriptService.windowRevision(source: "files:a:receipts1")
+        XCTAssertTrue(revision.hasPrefix("w1:"))
+        XCTAssertEqual(revision, TranscriptService.windowRevision(source: "files:a:receipts1"))
+        XCTAssertNotEqual(revision, TranscriptService.windowRevision(source: "files:a:receipts2"))
+        let page = try service.windowResponse(events: [["id": "9", "role": "user", "tool": "", "text": "tail"]],
+                                              revision: revision, hasOlder: true, olderCursor: "seq:9")
+        XCTAssertEqual(page["window"] as? Bool, true)
+        XCTAssertEqual(page["hasOlder"] as? Bool, true)
+        XCTAssertEqual(page["olderCursor"] as? String, "seq:9")
+        XCTAssertEqual(page["revision"] as? String, revision)
+        XCTAssertNil(page["replaceEvents"])
+        XCTAssertNil(page["notModified"])
+        XCTAssertNil(page["baseRevision"])
+        XCTAssertNil(page["eventOrder"])
+        let complete = try service.windowResponse(events: [], revision: revision, hasOlder: false, olderCursor: nil)
+        XCTAssertEqual(complete["hasOlder"] as? Bool, false)
+        XCTAssertNil(complete["olderCursor"])
+        XCTAssertThrowsError(try service.windowResponse(events: [], revision: revision, hasOlder: true, olderCursor: nil))
+        XCTAssertThrowsError(try service.windowResponse(events: [], revision: revision, hasOlder: false, olderCursor: "seq:1"))
+    }
 }
