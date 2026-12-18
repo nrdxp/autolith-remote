@@ -241,6 +241,101 @@ final class NativeLiveStreamTests: XCTestCase {
         XCTAssertThrowsError(try EventStream.subscription(#"{"operation":"subscribe","id":"s","liveTranscriptVersion":true}"#))
         XCTAssertThrowsError(try EventStream.subscription(#"{"operation":"subscribe","id":"s","liveTranscriptVersion":"1"}"#))
     }
+    func testPostReadyConnectionFailureEmitsResync() throws {
+        let server = try FakeNativeServer { fd in
+            do {
+                _ = try NativeFrame.read(fd: fd, timeout: 5)
+                try NativeFrame.write(fd: fd, text: #"(:reply :id 1 :result (:server-id "w1" :connection-id "c1" :version 2 :server-version "0.77.0" :capabilities nil :methods nil :interaction-types nil :operation-scope "s" :operation-counter 0 :limits nil))"#, socket: true)
+                _ = try NativeFrame.read(fd: fd, timeout: 5)
+                try NativeFrame.write(fd: fd, text: #"(:reply :id 2 :result (:status :fresh :epoch "e1" :cursor 10 :snapshot (:state (:session-id "s" :title "Session" :workspace "/work" :model "m1" :effort "high" :permission-mode :full-access :turn-state :running :live-job-count 0 :queue (:queued 0 :steering 0)) :history (:records nil :more-p nil)) :record-sequence 1 :judgments nil))"#, socket: true)
+                try NativeFrame.write(fd: fd, text: #"(:event :subscription-id "1" :channel-id "s" :epoch "e1" :cursor 10 :topic :subscription-ready :data nil)"#, socket: true)
+            } catch {
+                XCTFail("Fake native server failed: \(error)")
+            }
+        }
+        let outputs = LockedBox<[NativeLiveOutput]>([])
+        let failures = LockedBox<[Error]>([])
+        let expectation = expectation(description: "post-ready connection failure")
+        expectation.expectedFulfillmentCount = 2
+        let stream = NativeLiveStream(
+            sessionID: "s",
+            endpointProvider: { NativeEndpoint(host: "127.0.0.1", port: Int(server.port), serverID: "w1") },
+            outputQueue: DispatchQueue(label: "native-live-connection-failure-test"),
+            onOutput: { output in
+                outputs.withLock { $0.append(output) }
+                expectation.fulfill()
+            },
+            onSetupFailure: { error in
+                failures.withLock { $0.append(error) }
+                XCTFail("Unexpected setup failure: \(error)")
+            }
+        )
+        stream.start()
+        waitForExpectations(timeout: 3)
+        stream.stop()
+        XCTAssertTrue(failures.withLock { $0.isEmpty })
+        let captured = outputs.withLock { $0 }
+        guard case .ready = captured[0] else { return XCTFail("Expected ready") }
+        guard case .resync(let reason) = captured[1] else { return XCTFail("Expected resync after connection failure") }
+        XCTAssertTrue(reason.contains("closed"), reason)
+    }
+
+    func testReceiveTimeoutAfterReadyEmitsResync() throws {
+        let server = try FakeNativeServer { fd in
+            do {
+                _ = try NativeFrame.read(fd: fd, timeout: 5)
+                try NativeFrame.write(fd: fd, text: #"(:reply :id 1 :result (:server-id "w1" :connection-id "c1" :version 2 :server-version "0.77.0" :capabilities nil :methods nil :interaction-types nil :operation-scope "s" :operation-counter 0 :limits nil))"#, socket: true)
+                _ = try NativeFrame.read(fd: fd, timeout: 5)
+                try NativeFrame.write(fd: fd, text: #"(:reply :id 2 :result (:status :fresh :epoch "e1" :cursor 10 :snapshot (:state (:session-id "s" :title "Session" :workspace "/work" :model "m1" :effort "high" :permission-mode :full-access :turn-state :running :live-job-count 0 :queue (:queued 0 :steering 0)) :history (:records nil :more-p nil)) :record-sequence 1 :judgments nil))"#, socket: true)
+                try NativeFrame.write(fd: fd, text: #"(:event :subscription-id "1" :channel-id "s" :epoch "e1" :cursor 10 :topic :subscription-ready :data nil)"#, socket: true)
+                Thread.sleep(forTimeInterval: 0.5)
+            } catch {
+                XCTFail("Fake native server failed: \(error)")
+            }
+        }
+        let outputs = LockedBox<[NativeLiveOutput]>([])
+        let failures = LockedBox<[Error]>([])
+        let expectation = expectation(description: "receive timeout resync")
+        expectation.expectedFulfillmentCount = 2
+        let stream = NativeLiveStream(
+            sessionID: "s",
+            endpointProvider: { NativeEndpoint(host: "127.0.0.1", port: Int(server.port), serverID: "w1") },
+            outputQueue: DispatchQueue(label: "native-live-timeout-test"),
+            onOutput: { output in
+                outputs.withLock { $0.append(output) }
+                expectation.fulfill()
+            },
+            onSetupFailure: { error in
+                failures.withLock { $0.append(error) }
+                XCTFail("Unexpected setup failure: \(error)")
+            },
+            receiveTimeout: 0.15
+        )
+        stream.start()
+        waitForExpectations(timeout: 3)
+        stream.stop()
+        XCTAssertTrue(failures.withLock { $0.isEmpty })
+        let captured = outputs.withLock { $0 }
+        guard case .ready = captured[0] else { return XCTFail("Expected ready") }
+        guard case .resync(let reason) = captured[1] else { return XCTFail("Expected resync after timeout") }
+        XCTAssertTrue(reason.contains("timed out"), reason)
+    }
+
+    func testProcessEventRejectsEpochChangeAndCursorRegression() throws {
+        var status = try NativeStatusTranslator(
+            sessionID: "s",
+            state: try native("(:session-id \"s\" :title \"T\" :workspace \"/w\" :model \"m\" :effort \"high\" :permission-mode :sandboxed :turn-state :running :live-job-count 0 :queue (:queued 0 :steering 0))").propertyList()
+        )
+        var cursor = 10
+        let statusEvent = try native("(:event :subscription-id \"1\" :channel-id \"s\" :epoch \"e1\" :cursor 11 :topic :state :data (:title \"Changed\"))")
+        let accepted = try NativeLiveStream.processEvent(statusEvent, sessionID: "s", subscriptionID: "1", epoch: "e1", status: &status, lastCursor: &cursor)
+        XCTAssertNotNil(accepted.output)
+        XCTAssertEqual(cursor, 11)
+        let changedEpoch = try native("(:event :subscription-id \"1\" :channel-id \"s\" :epoch \"e2\" :cursor 12 :topic :state :data (:title \"Changed\"))")
+        XCTAssertThrowsError(try NativeLiveStream.processEvent(changedEpoch, sessionID: "s", subscriptionID: "1", epoch: "e1", status: &status, lastCursor: &cursor))
+        let regressed = try native("(:event :subscription-id \"1\" :channel-id \"s\" :epoch \"e1\" :cursor 10 :topic :state :data (:title \"Changed\"))")
+        XCTAssertThrowsError(try NativeLiveStream.processEvent(regressed, sessionID: "s", subscriptionID: "1", epoch: "e1", status: &status, lastCursor: &cursor))
+    }
 }
 
 final class FakeNativeServer {

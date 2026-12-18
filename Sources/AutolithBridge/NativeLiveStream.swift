@@ -337,6 +337,7 @@ final class NativeLiveStream {
     private let outputQueue: DispatchQueue
     private let onOutput: (NativeLiveOutput) -> Void
     private let onSetupFailure: (Error) -> Void
+    private let receiveTimeout: TimeInterval
     private let workerQueue = DispatchQueue(label: "autolith.bridge.native-stream")
     private let lock = NSLock()
     private var connection: NativeConnection?
@@ -346,12 +347,14 @@ final class NativeLiveStream {
          endpointProvider: @escaping () throws -> NativeEndpoint,
          outputQueue: DispatchQueue,
          onOutput: @escaping (NativeLiveOutput) -> Void,
-         onSetupFailure: @escaping (Error) -> Void) {
+         onSetupFailure: @escaping (Error) -> Void,
+         receiveTimeout: TimeInterval = 30) {
         self.sessionID = sessionID
         self.endpointProvider = endpointProvider
         self.outputQueue = outputQueue
         self.onOutput = onOutput
         self.onSetupFailure = onSetupFailure
+        self.receiveTimeout = receiveTimeout
     }
 
     func start() {
@@ -420,7 +423,7 @@ final class NativeLiveStream {
             deliver(.ready(status.json))
 
             while !isStopped() {
-                let frame = try conn.receive(timeout: nil)
+                let frame = try conn.receive(timeout: receiveTimeout)
                 if isStopped() { break }
                 let outcome = try Self.processEvent(frame,
                                                     sessionID: sessionID,
