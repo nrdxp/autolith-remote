@@ -321,8 +321,15 @@ final class Client {
     func armDeadlines() {
         let cycle = self.cycle
         queue.asyncAfter(deadline: .now() + (authenticated ? 30 : 5)) { [weak self] in
-            guard let self, self.cycle == cycle, !self.finished, !self.dispatched,
-                  !self.authenticated || !self.bodyStarted else { return }
+            guard let self, self.cycle == cycle, !self.finished, !self.dispatched else { return }
+            if self.authenticated && !self.bodyStarted {
+                // An idle keep-alive connection has no request to answer. Close it
+                // silently instead of writing an unsolicited 408 response.
+                self.context.cancel()
+                self.connection.cancel()
+                return
+            }
+            guard !self.authenticated || !self.bodyStarted else { return }
             self.fail(408, "Request header or body timed out")
         }
         queue.asyncAfter(deadline: context.deadline) { [weak self] in
