@@ -110,7 +110,7 @@ final class MessageService: @unchecked Sendable {
         }
     }
 
-    func decorateTranscript(_ object: [String: Any], sessionID: String) -> [String: Any] {
+    func decorateTranscript(_ object: [String: Any], sessionID: String, includePendingOutbox: Bool = true) -> [String: Any] {
         var result = object
         var events = object["events"] as? [[String: Any]] ?? []
         for i in events.indices {
@@ -118,7 +118,9 @@ final class MessageService: @unchecked Sendable {
                 events[i]["isRead"] = outbox.isRead(sessionID + "#" + id, role: events[i]["role"] as? String ?? "")
             }
         }
-        events += outbox.pending(sessionID: sessionID).map(event)
+        if includePendingOutbox {
+            events += outbox.pending(sessionID: sessionID).map(event)
+        }
         result["events"] = events
         return result
     }

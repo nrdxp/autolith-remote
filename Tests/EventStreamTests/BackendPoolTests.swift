@@ -203,4 +203,32 @@ final class BackendPoolTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "The Autolith world server is not running.")
         }
     }
+    func testRoutesTranscriptWindowsWithoutFullProjection() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        let complete = expectation(description: "window pages served")
+        server.serve { socket in
+            defer { complete.fulfill() }
+            try server.authenticate(socket)
+            var request = try ManagementTestServer.request(server.receive(socket))
+            XCTAssertEqual(request["operation"] as? String, "transcript")
+            XCTAssertEqual(request["id"] as? String, "s")
+            XCTAssertEqual(request["tail"] as? Bool, true)
+            XCTAssertNil(request["before"])
+            try server.reply(socket, ["events": [["id": "9"]], "hasOlder": true, "oldestSequence": 9])
+            request = try ManagementTestServer.request(server.receive(socket))
+            XCTAssertEqual(request["operation"] as? String, "transcript")
+            XCTAssertEqual(request["id"] as? String, "s")
+            XCTAssertEqual(request["before"] as? Int, 9)
+            XCTAssertNil(request["tail"])
+            try server.reply(socket, ["events": [], "hasOlder": false])
+        }
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        let tail = try JSONSerialization.jsonObject(with: pool.call(Data(#"{"operation":"transcript","id":"s","tail":true}"#.utf8))) as? [String: Any]
+        XCTAssertEqual(tail?["hasOlder"] as? Bool, true)
+        XCTAssertEqual(tail?["oldestSequence"] as? Int, 9)
+        let older = try JSONSerialization.jsonObject(with: pool.call(Data(#"{"operation":"transcript","id":"s","before":9}"#.utf8))) as? [String: Any]
+        XCTAssertEqual(older?["hasOlder"] as? Bool, false)
+        wait(for: [complete], timeout: 5)
+    }
 }

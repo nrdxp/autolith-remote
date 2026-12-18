@@ -108,6 +108,39 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
         }
         if object["operation"] as? String == "transcript-sync", let id = object["id"] as? String {
             func source() throws -> String { try backend.transcriptRevision(id, context: context) + ":" + messageService.outbox.revision }
+            if let window = try TranscriptService.parseWindowRequest(object) {
+                let beforeSequence: Int?
+                switch window {
+                case .newest: beforeSequence = nil
+                case .older(let sequence): beforeSequence = sequence
+                }
+                for _ in 0..<3 {
+                    let before = try source()
+                    var request: [String: Any] = ["operation": "transcript", "id": id]
+                    if let beforeSequence { request["before"] = beforeSequence } else { request["tail"] = true }
+                    let data = try executeAutolith(JSONSerialization.data(withJSONObject: request), context: context)
+                    let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+                    if reply["error"] != nil { return data }
+                    let after = try source()
+                    if before != after { continue }
+                    guard let hasOlder = reply["hasOlder"] as? Bool else {
+                        throw BridgeError.invalid("Invalid transcript window response.")
+                    }
+                    let decorated = messageService.decorateTranscript(reply, sessionID: id, includePendingOutbox: beforeSequence == nil)
+                    let events = decorated["events"] as? [[String: Any]] ?? []
+                    var olderCursor: String?
+                    if hasOlder {
+                        guard let oldest = reply["oldestSequence"] as? Int else {
+                            throw BridgeError.invalid("Invalid transcript window response.")
+                        }
+                        olderCursor = try TranscriptService.windowCursor(sequence: oldest)
+                    }
+                    let revision = TranscriptService.windowRevision(source: before)
+                    let response = try transcripts.windowResponse(events: events, revision: revision, hasOlder: hasOlder, olderCursor: olderCursor)
+                    return try JSONSerialization.data(withJSONObject: response)
+                }
+                throw BridgeError.invalid("The transcript changed while reading the window. Try again.")
+            }
             let before = try source()
             if let cached = transcripts.cachedResponse(sessionID: id, source: before, revision: object["revision"] as? String) {
                 return try JSONSerialization.data(withJSONObject: cached)
@@ -141,7 +174,7 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
             return try JSONSerialization.data(withJSONObject: WorkspaceBrowser.listing(path: object["path"] as? String))
         }
         if object["operation"] as? String == "capabilities" {
-            return try JSONSerialization.data(withJSONObject: ["pushEnabled": pushService.enabled, "eventStreamVersion": 1, "transcriptSyncVersion": 1, "backendTransport": "management-rpc", "idleShutdownSupported": false])
+            return try JSONSerialization.data(withJSONObject: ["pushEnabled": pushService.enabled, "eventStreamVersion": 1, "transcriptSyncVersion": 2, "backendTransport": "management-rpc", "idleShutdownSupported": false])
         }
         if object["operation"] as? String == "activity-register" {
             try pushService.register(object, beforeMutation: { try context.check() })
