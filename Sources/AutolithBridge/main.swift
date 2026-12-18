@@ -6,6 +6,15 @@ import Glibc
 #endif
 import BridgeCore
 
+if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--native-endpoint-helper" {
+    do {
+        try NativeEndpointProvider.copyEndpointFrame()
+        exit(0)
+    } catch {
+        fputs("Native endpoint helper failed: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
 // The listener accepts loopback only. Tailscale Serve owns remote HTTPS.
 let environment = ProcessInfo.processInfo.environment
 let transcripts = TranscriptService()
@@ -174,7 +183,7 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
             return try JSONSerialization.data(withJSONObject: WorkspaceBrowser.listing(path: object["path"] as? String))
         }
         if object["operation"] as? String == "capabilities" {
-            return try JSONSerialization.data(withJSONObject: ["pushEnabled": pushService.enabled, "eventStreamVersion": 1, "transcriptSyncVersion": 2, "backendTransport": "management-rpc", "idleShutdownSupported": false])
+            return try JSONSerialization.data(withJSONObject: ["pushEnabled": pushService.enabled, "eventStreamVersion": 1, "liveTranscriptVersion": 1, "transcriptSyncVersion": 2, "backendTransport": "management-rpc", "idleShutdownSupported": false])
         }
         if object["operation"] as? String == "activity-register" {
             try pushService.register(object, beforeMutation: { try context.check() })

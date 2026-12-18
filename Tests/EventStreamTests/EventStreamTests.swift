@@ -112,6 +112,94 @@ final class EventStreamTests: XCTestCase {
         XCTAssertTrue(try header(rpc).hasPrefix("HTTP/1.1 200"))
     }
 
+    func testCapabilitiesAdvertiseLiveTranscript() throws {
+        let fixture = try Fixture()
+        defer { fixture.stop() }
+        let socket = try fixture.connect()
+        defer { close(socket) }
+        let body = #"{"operation":"capabilities"}"#
+        try write(socket, Data("POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(fixture.token)\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)".utf8))
+        let response = try header(socket)
+        XCTAssertTrue(response.hasPrefix("HTTP/1.1 200"))
+        let lengthLine = try XCTUnwrap(response.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("content-length:") })
+        let length = try XCTUnwrap(Int(lengthLine.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)))
+        let payload = try read(socket, length)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        XCTAssertEqual(object["liveTranscriptVersion"] as? Int, 1)
+        XCTAssertEqual(object["eventStreamVersion"] as? Int, 1)
+    }
+
+    func testLiveSubscriptionStreamsVersionTwoEvents() throws {
+        let server = try FakeNativeServer { fd in
+            do {
+                let hello = try NativeFrame.read(fd: fd, timeout: 5)
+                guard case .list(let helloItems) = hello, helloItems.first?.atomValue == ":hello" else {
+                    XCTFail("Expected hello request"); return
+                }
+                try NativeFrame.write(fd: fd, text: #"(:reply :id 1 :result (:server-id "w1" :connection-id "c1" :version 2 :server-version "0.77.0" :capabilities nil :methods nil :interaction-types nil :operation-scope "s" :operation-counter 0 :limits nil))"#, socket: true)
+                let subscribe = try NativeFrame.read(fd: fd, timeout: 5)
+                guard case .list(let subscribeItems) = subscribe, subscribeItems.first?.atomValue == ":subscribe" else {
+                    XCTFail("Expected subscribe request"); return
+                }
+                let fields = try NativeValue.propertyList(Array(subscribeItems.dropFirst()))
+                XCTAssertEqual(fields["channel-id"]?.stringValue, "s")
+                XCTAssertEqual(fields["watches-p"]?.booleanValue, true)
+                try NativeFrame.write(fd: fd, text: #"(:reply :id 2 :result (:status :fresh :epoch "e1" :cursor 0 :snapshot (:state (:session-id "s" :title "Session" :workspace "/work" :model "m1" :effort "high" :permission-mode :ask :turn-state :idle :live-job-count 0 :queue (:queued 0 :steering 0)) :history (:records nil :more-p nil)) :record-sequence 1 :judgments nil))"#, socket: true)
+                try NativeFrame.write(fd: fd, text: #"(:event :subscription-id "1" :channel-id "s" :epoch "e1" :cursor 0 :topic :subscription-ready :data nil)"#, socket: true)
+                try NativeFrame.write(fd: fd, text: #"(:event :subscription-id "1" :channel-id "s" :epoch "e1" :cursor 1 :topic :state :data (:title "Updated" :turn-state :running))"#, socket: true)
+                try NativeFrame.write(fd: fd, text: #"(:event :subscription-id "1" :channel-id "s" :epoch "e1" :cursor 2 :topic :transcript :data (:op :insert :records ((:id (:durable "s" 1) :kind :message :time 4000000000 :data (:role :assistant :text "hello")))))"#, socket: true)
+                Thread.sleep(forTimeInterval: 0.5)
+            } catch { XCTFail("Fake native server failed: \(error)") }
+        }
+        let fixture = try Fixture(nativeEndpoint: "127.0.0.1:\(server.port):w1")
+        defer { fixture.stop() }
+        let socket = try fixture.connect()
+        defer { close(socket) }
+        try write(socket, Data(fixture.handshake().utf8) + masked(#"{"operation":"subscribe","id":"s","liveTranscriptVersion":1}"#))
+        XCTAssertTrue(try header(socket).hasPrefix("HTTP/1.1 101"))
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame(socket).1.utf8)) as? [String: Any])
+        XCTAssertEqual(snapshot["version"] as? Int, 2)
+        XCTAssertEqual(snapshot["type"] as? String, "snapshot")
+        XCTAssertEqual(snapshot["sessionID"] as? String, "s")
+        XCTAssertEqual(snapshot["sequence"] as? Int, 1)
+        let status = try XCTUnwrap(snapshot["status"] as? [String: Any])
+        XCTAssertEqual(status["id"] as? String, "s")
+        let epoch = try XCTUnwrap(snapshot["epoch"] as? String)
+        let statusEvent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame(socket).1.utf8)) as? [String: Any])
+        XCTAssertEqual(statusEvent["version"] as? Int, 2)
+        XCTAssertEqual(statusEvent["type"] as? String, "event")
+        XCTAssertEqual(statusEvent["kind"] as? String, "status")
+        XCTAssertEqual(statusEvent["sequence"] as? Int, 2)
+        XCTAssertEqual(statusEvent["epoch"] as? String, epoch)
+        let statusPayload = try XCTUnwrap(statusEvent["payload"] as? [String: Any])
+        let updatedStatus = try XCTUnwrap(statusPayload["status"] as? [String: Any])
+        XCTAssertEqual(updatedStatus["title"] as? String, "Updated")
+        let transcriptEvent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame(socket).1.utf8)) as? [String: Any])
+        XCTAssertEqual(transcriptEvent["kind"] as? String, "transcript")
+        XCTAssertEqual(transcriptEvent["sequence"] as? Int, 3)
+        let payload = try XCTUnwrap(transcriptEvent["payload"] as? [String: Any])
+        XCTAssertEqual(payload["op"] as? String, "insert")
+        let events = try XCTUnwrap(payload["events"] as? [[String: Any]])
+        XCTAssertEqual(events.first?["id"] as? String, "1")
+        XCTAssertEqual(events.first?["text"] as? String, "hello")
+        shutdown(socket, Int32(SHUT_RDWR))
+    }
+
+    func testLiveSubscriptionFallsBackToLegacySnapshots() throws {
+        let unusedPort = UInt16.random(in: 50000...60000)
+        let fixture = try Fixture(nativeEndpoint: "127.0.0.1:\(unusedPort):w1")
+        defer { fixture.stop() }
+        let socket = try fixture.connect()
+        defer { close(socket) }
+        try write(socket, Data(fixture.handshake().utf8) + masked(#"{"operation":"subscribe","id":"s","liveTranscriptVersion":1}"#))
+        XCTAssertTrue(try header(socket).hasPrefix("HTTP/1.1 101"))
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame(socket).1.utf8)) as? [String: Any])
+        XCTAssertEqual(envelope["version"] as? Int, 1)
+        XCTAssertEqual(envelope["type"] as? String, "snapshot")
+        let status = try XCTUnwrap(envelope["status"] as? [String: Any])
+        XCTAssertEqual(status["id"] as? String, "s")
+        shutdown(socket, Int32(SHUT_RDWR))
+    }
     private struct Failure: Error {}
     private func write(_ socket: Int32, _ data: Data) throws {
         try data.withUnsafeBytes { buffer in
@@ -164,7 +252,7 @@ final class EventStreamTests: XCTestCase {
         let port = UInt16.random(in: 30000...60000)
         let token = UUID().uuidString + UUID().uuidString
         let management: ManagementTestServer
-        init() throws {
+        init(nativeEndpoint: String? = nil) throws {
             management = try ManagementTestServer()
             directory = management.directory
             let tokenFile = directory.appendingPathComponent("bridge-token")
@@ -195,6 +283,7 @@ final class EventStreamTests: XCTestCase {
             env["AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET"] = management.path
             env["AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE"] = management.tokenPath
             env["AUTOLITH_BRIDGE_PORT"] = String(port)
+        if let nativeEndpoint { env["AUTOLITH_NATIVE_ENDPOINT"] = nativeEndpoint }
             process.environment = env
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.standardError
