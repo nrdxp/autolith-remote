@@ -9,6 +9,10 @@ final class EventStream {
     private let backend: BackendPool
     private let onClose: () -> Void
     private let receiptRevision: () -> String
+    private let nativeEndpoint: () throws -> NativeEndpoint
+    private var nativeStream: NativeLiveStream?
+    private var liveTranscript = false
+    private var liveSnapshotSent = false
     private var decoder = WebSocketDecoder(maximumMessageBytes: 8192)
     private var pollTimer: DispatchSourceTimer?
     private var pollInFlight = false
@@ -24,9 +28,12 @@ final class EventStream {
     private var sequence = 0
 
     init(connection: BridgeConnection, queue: DispatchQueue, backend: BackendPool,
-         receiptRevision: @escaping () -> String = { "" }, onClose: @escaping () -> Void) {
+         receiptRevision: @escaping () -> String = { "" },
+         nativeEndpoint: @escaping () throws -> NativeEndpoint = { try NativeEndpointProvider.endpoint() },
+         onClose: @escaping () -> Void) {
         self.connection = connection; self.queue = queue; self.backend = backend; self.onClose = onClose
         self.receiptRevision = receiptRevision
+        self.nativeEndpoint = nativeEndpoint
     }
 
     func start(response: Data, remainder: Data) {
@@ -87,20 +94,98 @@ final class EventStream {
                   number.doubleValue >= 0, number.doubleValue <= 9_007_199_254_740_991,
                   number.doubleValue.rounded(.down) == number.doubleValue else { throw BridgeError.invalid("Invalid cursor") }
         }
+        if let live = object["liveTranscriptVersion"] {
+            guard let number = live as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue == 1 else { throw BridgeError.invalid("Invalid live transcript version") }
+        }
         return object
     }
 
     private func subscribe(_ text: String) throws {
         let object = try Self.subscription(text)
         sessionID = object["id"] as! String
-        epoch = object["epoch"] as? String ?? ""
         subscribed = true
         epoch = UUID().uuidString
+        if object["liveTranscriptVersion"] != nil {
+            liveTranscript = true
+            let stream = NativeLiveStream(sessionID: sessionID,
+                                          endpointProvider: nativeEndpoint,
+                                          outputQueue: queue,
+                                          onOutput: { [weak self] output in self?.receiveNative(output) },
+                                          onSetupFailure: { [weak self] _ in self?.fallbackToPolling() })
+            nativeStream = stream
+            stream.start()
+            return
+        }
+        startPolling()
+    }
+
+    private func startPolling() {
         let pollTimer = DispatchSource.makeTimerSource(queue: queue)
         pollTimer.schedule(deadline: .now(), repeating: 2)
         pollTimer.setEventHandler { [weak self] in self?.poll() }
         self.pollTimer = pollTimer
         pollTimer.resume()
+    }
+
+    private func stopNative() {
+        nativeStream?.stop()
+        nativeStream = nil
+    }
+
+    private func fallbackToPolling() {
+        guard !closing else { return }
+        liveTranscript = false
+        stopNative()
+        if pollTimer == nil { startPolling() }
+    }
+
+    private func receiveNative(_ output: NativeLiveOutput) {
+        guard !closing, liveTranscript else { return }
+        switch output {
+        case .ready(let status):
+            guard !liveSnapshotSent else { return }
+            liveSnapshotSent = true
+            sendLive(["type": "snapshot", "status": status, "activity": []])
+        case .status(let status):
+            guard liveSnapshotSent else { return }
+            sendLive(["type": "event", "kind": "status", "payload": ["status": status]])
+        case .transcript(let operation):
+            guard liveSnapshotSent else { return }
+            var payload: [String: Any]
+            switch operation {
+            case .insert(let events):
+                payload = ["op": "insert", "events": events]
+            case .append(let id, let offset, let text, let retainFrom):
+                payload = ["op": "append", "id": id, "offset": offset, "text": text]
+                if let retainFrom { payload["retainFrom"] = retainFrom }
+            case .replace(let removeIds, let events):
+                payload = ["op": "replace", "removeIds": removeIds, "events": events]
+            }
+            sendLive(["type": "event", "kind": "transcript", "payload": payload])
+        case .resync(let reason):
+            guard liveSnapshotSent else { fallbackToPolling(); return }
+            let message = reason.isEmpty ? "resync-required" : String(reason.prefix(4096))
+            sendLive(["type": "event", "kind": "resync", "payload": ["reason": message]])
+            stopNative()
+            finish(code: 1011, reason: "Backend stream requires resync")
+        }
+    }
+
+    private func sendLive(_ fields: [String: Any]) {
+        guard !closing, sequence < Int.max else { fail("Backend event sequence exhausted."); return }
+        var object = fields
+        object["version"] = 2
+        object["sessionID"] = sessionID
+        object["epoch"] = epoch
+        object["sequence"] = sequence + 1
+        do {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            guard let text = String(data: data, encoding: .utf8) else { fail("Could not encode backend event."); return }
+            sequence += 1
+            receivedEnvelope = true
+            send(WebSocketEncoder.text(text))
+        } catch { fail("Could not encode backend event.") }
     }
 
     private var pollContext: BackendRequestContext?
@@ -184,8 +269,8 @@ final class EventStream {
 
     private func fail(_ message: String) {
         guard !closing else { return }
-        let object: [String: Any] = ["version": 1, "type": "error", "sessionID": sessionID,
-                                     "epoch": epoch, "sequence": sequence, "error": String(message.prefix(4096))]
+        let object: [String: Any] = ["version": liveTranscript ? 2 : 1, "type": "error", "sessionID": sessionID,
+                                      "epoch": epoch, "sequence": sequence, "error": String(message.prefix(4096))]
         if let data = try? JSONSerialization.data(withJSONObject: object), let text = String(data: data, encoding: .utf8) {
             send(WebSocketEncoder.text(text))
         }
@@ -196,6 +281,7 @@ final class EventStream {
         guard !closing else { return }
         closing = true
         stopPolling()
+        stopNative()
         timer?.cancel(); timer = nil
         if let frame = try? WebSocketEncoder.close(code: code, reason: reason) { send(frame) }
         queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.stop() }
@@ -211,6 +297,7 @@ final class EventStream {
         closed = true; closing = true
         timer?.cancel(); timer = nil
         stopPolling()
+        stopNative()
         connection.cancel()
         onClose()
     }
