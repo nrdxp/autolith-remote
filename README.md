@@ -10,13 +10,19 @@ On the backend host, install Autolith 0.77 and configure your provider credentia
 
 ### 1. Build the bridge
 
-With a Swift toolchain (Xcode or the Command Line Tools on macOS):
+With a Swift 5.10 toolchain (Xcode or the Command Line Tools on macOS, or Swift on Linux):
 
 ```sh
 swift build -c release
 ```
 
-With Nix, `nix profile add github:nrdxp/autolith-remote#autolith-bridge` installs the same bridge.
+For a prebuilt Linux x86_64 archive, download
+`autolith-bridge-<version>-linux-x86_64.tar.gz` from a `bridge-v*` release at
+https://github.com/nrdxp/autolith-remote/releases, extract it, and run
+`./autolith-bridge/bin/autolith-bridge`. The archive includes the Swift runtime
+libraries and needs x86_64 Linux with glibc 2.35+.
+
+With Nix, `nix profile add github:nrdxp/autolith-remote/world-server-port#autolith-bridge` installs the same bridge.
 
 ### 2. Start it
 
@@ -60,7 +66,7 @@ Connect Tailscale on the computer and iPad. In the app, enter your computer's Ta
 
 ## Companion bridge
 
-Run the bridge on macOS 14+ or Linux with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run Autolith on the same host. Building needs a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries; Nix is optional.
+Run the bridge on macOS 14+ or Linux. The prebuilt Linux archive requires glibc 2.35+; source and Nix builds work with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run Autolith on the same host. Building needs a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries; Nix is optional.
 
 Autolith 0.77 runs every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600. A missing config directory is created with mode 0700; an existing one keeps its mode. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
 

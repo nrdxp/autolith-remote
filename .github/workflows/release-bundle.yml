@@ -1,0 +1,73 @@
+name: Linux bridge bundle
+
+on:
+  push:
+    tags:
+      - 'bridge-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and package bridge in Ubuntu 22.04 Swift image
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#bridge-}"
+          docker run --rm \
+            -e VERSION="$version" \
+            -v "$PWD:/work" -w /work \
+            swift:5.10-jammy \
+            bash -euxo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends patchelf
+              swift build -c release --disable-sandbox
+              chmod +x Tools/package-linux-release.sh
+              Tools/package-linux-release.sh .build/release/autolith-bridge "$VERSION"
+            '
+
+      - name: Smoke test extracted bundle in clean Ubuntu 22.04 container
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#bridge-}"
+          docker run --rm \
+            -e VERSION="$version" \
+            -v "$PWD:/work" -w /work \
+            ubuntu:22.04 \
+            bash -euxo pipefail -c '
+              archive="dist/autolith-bridge-${VERSION}-linux-x86_64.tar.gz"
+              tmp="$(mktemp -d)"
+              state="$(mktemp -d)"
+              tar -xzf "$archive" -C "$tmp"
+              set +e
+              env -i HOME=/root XDG_STATE_HOME="$state" \
+                AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET=/unused \
+                "$tmp/autolith-bridge/bin/autolith-bridge" > "$tmp/startup.log" 2>&1
+              status=$?
+              set -e
+              echo "exit status: $status"
+              test "$status" -eq 69
+              test "$(wc -c < "$state/autolith-bridge/token")" -eq 64
+              case "$(cat "$tmp/startup.log")" in
+                *"Bridge token file: $state/autolith-bridge/token"*) ;;
+                *) cat "$tmp/startup.log"; exit 1 ;;
+              esac
+              echo "bundle smoke test passed"
+            '
+
+      - name: Publish bridge GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#bridge-}"
+          asset="dist/autolith-bridge-${version}-linux-x86_64.tar.gz"
+          gh release create "$GITHUB_REF_NAME" "$asset" \
+            --verify-tag \
+            --title "Autolith bridge $version" \
+            --generate-notes
